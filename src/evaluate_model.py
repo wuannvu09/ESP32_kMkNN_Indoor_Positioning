@@ -19,7 +19,7 @@ import time
 import numpy as np
 import pandas as pd
 from pathlib import Path
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, KFold
 from sklearn.neighbors import KNeighborsRegressor
 from sklearn.preprocessing import StandardScaler, MinMaxScaler
 
@@ -49,7 +49,8 @@ def compute_errors(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
     mae_x = np.mean(np.abs(diff[:, 0]))
     mae_y = np.mean(np.abs(diff[:, 1]))
     mae_total = np.mean(euclidean_errors)
-    rmse = np.sqrt(np.mean(euclidean_errors ** 2))
+    mse_total = np.mean(euclidean_errors ** 2)
+    rmse = np.sqrt(mse_total)
     median_err = np.median(euclidean_errors)
     max_err = np.max(euclidean_errors)
     std_err = np.std(euclidean_errors)
@@ -72,6 +73,7 @@ def compute_errors(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
         "mae_x": round(mae_x, 4),
         "mae_y": round(mae_y, 4),
         "mae": round(mae_total, 4),
+        "mse": round(mse_total, 4),
         "rmse": round(rmse, 4),
         "median": round(median_err, 4),
         "max": round(max_err, 4),
@@ -90,6 +92,7 @@ def print_metrics(metrics: dict, title: str = ""):
     print(f"  MAE (x)      : {metrics['mae_x']:.4f} m")
     print(f"  MAE (y)      : {metrics['mae_y']:.4f} m")
     print(f"  MAE (2D)     : {metrics['mae']:.4f} m")
+    print(f"  MSE          : {metrics['mse']:.4f} m^2")
     print(f"  RMSE         : {metrics['rmse']:.4f} m")
     print(f"  Median Error : {metrics['median']:.4f} m")
     print(f"  Max Error    : {metrics['max']:.4f} m")
@@ -421,6 +424,141 @@ def evaluate_per_location():
 
 
 # ===================================================================
+#  7. DANH GIA CROSS-VALIDATION & TUNING K
+# ===================================================================
+
+def evaluate_cross_validation(k_values=[3, 5, 7], n_splits=5, test_size=0.2, random_state=42):
+    """5-Fold Cross Validation de tim K toi uu va tinh MSE.
+
+    1. Chia du lieu thanh 80% (CV) va 20% (Test).
+    2. Tren 80% du lieu, thuc hien 5-Fold CV:
+       - Voi moi fold: chia train_fold, val_fold.
+       - Voi moi gia tri k:
+         + Train kMkNN tren train_fold
+         + Tinh MSE tren val_fold
+    3. Tinh MSE trung binh cho moi k. Chon k co MSE thap nhat.
+    4. Train lai tren toan bo 80% voi k toi uu.
+    5. Test tren 20% giu lai va bao cao MSE, lap bang so sanh.
+    """
+    cfg = load_config()
+    features = cfg["preprocessing"]["features"]
+    method = cfg["preprocessing"]["method"]
+
+    print("\n" + "=" * 70)
+    print(f"  DANH GIA CHEO (CROSS-VALIDATION) {n_splits}-FOLD CHO K = {k_values}")
+    print("=" * 70)
+
+    # 1. Doc du lieu
+    df = load_raw_data()
+    df = clean_data(df, features)
+    X, y = split_features_targets(df, features)
+
+    # 2. Hold-out Test set (20%)
+    X_cv, X_test, y_cv, y_test, df_cv_idx, df_test_idx = train_test_split(
+        X, y, df.index, test_size=test_size, random_state=random_state
+    )
+    df_cv = df.iloc[df_cv_idx].reset_index(drop=True)
+
+    print(f"[1] Chia du lieu: {len(X_cv)} mau cho CV (Train+Val), {len(X_test)} mau cho Final Test.")
+
+    # 3. 5-Fold Cross Validation
+    kf = KFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    k_mse_scores = {k: [] for k in k_values}
+
+    print(f"\n[2] Bat dau {n_splits}-Fold CV...")
+    fold = 1
+    for train_idx, val_idx in kf.split(X_cv):
+        print(f"\n  -> Fold {fold}/{n_splits}:")
+        X_train_fold, X_val_fold = X_cv[train_idx], X_cv[val_idx]
+        y_train_fold, y_val_fold = y_cv[train_idx], y_cv[val_idx]
+        df_train_fold = df_cv.iloc[train_idx].reset_index(drop=True)
+
+        # Chuan hoa
+        if method == "minmax":
+            scaler = MinMaxScaler()
+        else:
+            scaler = StandardScaler()
+        X_train_scaled = scaler.fit_transform(X_train_fold)
+
+        # Buildup Phase
+        kmeans, labels, centroids = run_kmeans(X_train_scaled)
+        df_train_fold_copy = df_train_fold.copy()
+        df_train_fold_copy["cluster_id"] = labels
+        zoned_map = build_zoned_map(df_train_fold_copy, X_train_scaled, labels, centroids)
+
+        # Searching Phase tren Val fold cho cac gia tri k
+        for k in k_values:
+            estimator = PositionEstimator(scaler=scaler, kmeans_model=kmeans, zoned_map=zoned_map)
+            estimator.k_neighbors = k # Override k
+            
+            y_pred_val = []
+            for i in range(len(X_val_fold)):
+                res = estimator.estimate_position(X_val_fold[i].tolist())
+                y_pred_val.append([res["x"], res["y"]])
+            y_pred_val = np.array(y_pred_val)
+            
+            val_metrics = compute_errors(y_val_fold, y_pred_val)
+            k_mse_scores[k].append(val_metrics["mse"])
+            print(f"     [K={k}] Validation MSE = {val_metrics['mse']:.4f} m^2")
+        
+        fold += 1
+
+    # Tinh trung binh MSE cho moi K
+    avg_k_mse = {k: np.mean(scores) for k, scores in k_mse_scores.items()}
+    best_k = min(avg_k_mse, key=avg_k_mse.get)
+
+    print("\n[3] Ket qua Cross-Validation (Average MSE):")
+    for k in k_values:
+        mark = " (* TOI UU *)" if k == best_k else ""
+        print(f"  -> K = {k}: MSE = {avg_k_mse[k]:.4f} m^2{mark}")
+
+    # 4. Train tren toan bo 80% CV voi best_k
+    print(f"\n[4] Huan luyen mo hinh cuoi cung tren toan bo {len(X_cv)} mau voi K={best_k}...")
+    if method == "minmax":
+        final_scaler = MinMaxScaler()
+    else:
+        final_scaler = StandardScaler()
+    X_cv_scaled = final_scaler.fit_transform(X_cv)
+    
+    kmeans_final, labels_final, centroids_final = run_kmeans(X_cv_scaled)
+    df_cv_copy = df_cv.copy()
+    df_cv_copy["cluster_id"] = labels_final
+    zoned_map_final = build_zoned_map(df_cv_copy, X_cv_scaled, labels_final, centroids_final)
+    
+    estimator_final = PositionEstimator(scaler=final_scaler, kmeans_model=kmeans_final, zoned_map=zoned_map_final)
+    estimator_final.k_neighbors = best_k
+
+    # 5. Evaluate tren Final Test
+    print(f"\n[5] Danh gia tren tap Final Test ({len(X_test)} mau)...")
+    y_pred_test = []
+    for i in range(len(X_test)):
+        res = estimator_final.estimate_position(X_test[i].tolist())
+        y_pred_test.append([res["x"], res["y"]])
+    y_pred_test = np.array(y_pred_test)
+
+    test_metrics = compute_errors(y_test, y_pred_test)
+
+    # 6. Lap bang tong hop
+    print("\n" + "=" * 70)
+    print("  BANG TONG HOP SO SANH CÂU HINH K (Validation vs Test)")
+    print("=" * 70)
+    print(f"  {'Cau hinh K':<15} | {'Val MSE (Trung binh)':<22} | {'Test MSE (Final)':<20}")
+    print(f"  {'-'*15}-+-{'-'*22}-+-{'-'*20}")
+    
+    for k in k_values:
+        val_mse_str = f"{avg_k_mse[k]:.4f} m^2"
+        test_mse_str = f"{test_metrics['mse']:.4f} m^2" if k == best_k else "---"
+        mark = "*" if k == best_k else " "
+        print(f"  {mark} K = {k:<10} | {val_mse_str:<22} | {test_mse_str:<20}")
+
+    print("=" * 70)
+    print("\nChi tiet Final Test Error cho mo hinh tot nhat:")
+    print_metrics(test_metrics, f"FINAL TEST kMkNN voi K={best_k}")
+
+    return {"best_k": best_k, "cv_results": avg_k_mse, "test_metrics": test_metrics}
+
+
+# ===================================================================
 #  CHAY TRUC TIEP
 # ===================================================================
 
@@ -437,8 +575,11 @@ if __name__ == "__main__":
         evaluate_kmknn_split()
     elif mode == "location":
         evaluate_per_location()
+    elif mode == "cv":
+        evaluate_cross_validation()
     elif mode == "all":
         compare_models()
         evaluate_per_location()
+        evaluate_cross_validation()
     else:
-        print("Usage: python -m src.evaluate_model [compare|full|split|location|all]")
+        print("Usage: python -m src.evaluate_model [compare|full|split|location|cv|all]")
