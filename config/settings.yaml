@@ -1,0 +1,61 @@
+# ═══════════════════════════════════════════════════════════
+#  ESP32 kMkNN Indoor Positioning — Cấu hình hệ thống
+# ═══════════════════════════════════════════════════════════
+
+# ──── Thông số K-Means (Buildup Phase) ────
+kmeans:
+  s_factor: 2.0                     # Hệ số chia: k = sqrt(n) / s
+  min_clusters: 5                   # Số cụm tối thiểu
+  random_state: 42                  # Seed cho reproducibility
+
+# ──── Thông số KNN (Searching Phase) ────
+knn:
+  k_neighbors: 5                    # Số lân cận K cho KNN
+  distance_metric: "euclidean"      # Metric khoảng cách: euclidean | manhattan
+
+# ──── Chuẩn hóa dữ liệu ────
+preprocessing:
+  method: "zscore"                  # Phương pháp: zscore | minmax
+  features:
+    - "rssi_tx1"
+    - "rssi_tx2"
+    - "rssi_tx3"
+    - "rssi_tx4"
+
+# ──── Đường dẫn file ────
+paths:
+  raw_data: "data/raw/data.csv"
+  processed_data: "data/processed/"
+  scaler_model: "models/scaler.pkl"
+  kmeans_model: "models/kmeans_model.pkl"
+  zoned_map: "models/zoned_map.json"
+  esp32_header: "hardware/scanner_rx/kMkNN_model.h"
+
+# ──── BLE Hardware ────
+ble:
+  num_tx: 4                         # Số lượng Beacon TX
+  tx_names:
+    - "BLE-TX-01"
+    - "BLE-TX-02"
+    - "BLE-TX-03"
+    - "BLE-TX-04"
+  scan_interval_ms: 100             # Chu kỳ scan RSSI (ms)
+  signal_timeout_ms: 3000           # Timeout mất tín hiệu (ms)
+
+# ──── Server ────
+server:
+  host: "0.0.0.0"
+  port: 5000
+  serial_baudrate: 115200
+  serial_port: "COM13"              # Thay đổi theo máy
+
+# ──── Bản đồ phòng (Map Grid) ────
+map:
+  cell_size_m: 0.60                 # Kích thước mỗi ô (mét)
+  origin_col: 17                    # Cột grid của gốc tọa độ
+  main_area:
+    cols: 17                        # Số cột vùng chính
+    rows: 13                        # Số hàng vùng chính
+  extension:
+    cols_range: [11, 16]            # Phần mở rộng hình chữ L
+    rows_range: [13, 15]
